@@ -1,128 +1,280 @@
-"""Trace capture contract: schedule, activity set and marker names.
-
-Status: IMPLEMENTED for the Modal DDP experiment (2026-12-03). The values
-below are the GATE 2.1-2.4 decisions recorded in
-planning/modal-ddp-experiment.md, delegated to the agent by the student in
-that session and subject to the student's review before commit (this file is
-listed under ``gpu_review_required``). ``tests/test_capture.py`` pins them.
-
-* GATE 2.1 schedule: wait 5, warmup 5, active 5, repeat 1 -- fifteen
-  profiled steps, taken *after* the same warmup the benchmark uses.
-* GATE 2.2 activities: CPU and CUDA. No shapes, memory or stacks -- each
-  adds overhead and trace size, and this experiment asks the trace only
-  where time goes, not why an operator is slow.
-* GATE 2.3 markers: ``ss.step`` wraps a whole training step; the phase
-  markers wrap the loader wait, the host-to-device copy, forward, backward
-  and the optimizer step. Rules and the trace parser key off these names.
-* GATE 2.4 layout: one gzipped Chrome trace per rank,
-  ``traces/rank{r}.pt.trace.json.gz`` inside the run directory.
-
-Profiled runs are diagnostics (requirement SS-04): nothing captured under
-this profiler is a throughput figure. The unprofiled benchmark path never
-calls :func:`build_profiler`.
-
-torch is imported lazily so the contract itself can be read on any host.
-"""
+"""Bounded profiler capture with explicit event-to-training-step evidence."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import os
+import socket
+from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any
 
-__all__ = [
-    "MARKERS",
-    "PROFILE_MEMORY",
-    "RECORD_SHAPES",
-    "SCHEDULE",
-    "WITH_STACK",
-    "Markers",
-    "Schedule",
-    "build_profiler",
-    "profiled_step_count",
-    "trace_filename",
-]
+import torch
 
-
-@dataclass(frozen=True)
-class Schedule:
-    """``torch.profiler.schedule`` arguments (GATE 2.1)."""
-
-    wait: int
-    warmup: int
-    active: int
-    repeat: int
-
-
-@dataclass(frozen=True)
-class Markers:
-    """``record_function`` label names (GATE 2.3)."""
-
-    step: str
-    data_wait: str
-    h2d_copy: str
-    forward: str
-    backward: str
-    optimizer_step: str
-
-    def phases(self) -> tuple[str, ...]:
-        """The phase markers, i.e. every marker except the enclosing step."""
-        return (self.data_wait, self.h2d_copy, self.forward, self.backward, self.optimizer_step)
-
-
-SCHEDULE = Schedule(wait=5, warmup=5, active=5, repeat=1)
-MARKERS = Markers(
-    step="ss.step",
-    data_wait="ss.data_wait",
-    h2d_copy="ss.h2d_copy",
-    forward="ss.forward",
-    backward="ss.backward",
-    optimizer_step="ss.optimizer_step",
+from shardscope.config import from_mapping
+from shardscope.env import capture_environment
+from shardscope.errors import ConfigError
+from shardscope.execution import (
+    Uninstrumented,
+    resolve_device,
+    run_training,
+    step_csv_text,
+    summarize,
 )
-RECORD_SHAPES = False
-PROFILE_MEMORY = False
-WITH_STACK = False
+from shardscope.publication import staged_run
 
 
-def profiled_step_count(schedule: Schedule = SCHEDULE) -> int:
-    """Steps the profiled window must run for the schedule to complete."""
-    return (schedule.wait + schedule.warmup + schedule.active) * schedule.repeat
+def validate_capture(config):
+    """Simple validations for the capture settings"""
+    config = from_mapping(config.to_dict())
+    if config.capture is None:
+        raise ConfigError("profile requires an explicit capture config contract")
+    device = resolve_device(config.device)
+    if device.type == "mps":
+        raise ConfigError("MPS capture is unsupported; select cpu or cuda explicitly")
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise ConfigError("CUDA device requested but CUDA is unavailable")
+    labels = {
+        "cpu": torch.profiler.ProfilerActivity.CPU,
+        "cuda": torch.profiler.ProfilerActivity.CUDA,
+    }
+    supported = torch.profiler.supported_activities()
+    for label in config.capture.activities:
+        if labels[label] not in supported:
+            raise ConfigError(f"profiler activity {label!r} is unavailable")
+        if label == "cuda" and (device.type != "cuda" or not torch.cuda.is_available()):
+            raise ConfigError("cuda activity requires an available CUDA training device")
+    if device.type == "cuda" and "cuda" not in config.capture.activities:
+        raise ConfigError("CUDA training capture requires cuda activity")
+    return config, device, [labels[x] for x in config.capture.activities]
 
 
-def trace_filename(rank: int) -> str:
-    """Per-rank trace file name (GATE 2.4)."""
-    return f"rank{rank}.pt.trace.json.gz"
+def map_trace(path, expected, rank):
+    """Join explicit identity ranges to actual source-array marker indices.
 
-
-def build_profiler(*, trace_dir: str | Path, rank: int) -> Any:
-    """A ``torch.profiler.profile`` configured by this contract.
-
-    The trace is exported when the schedule's active phase completes; the
-    caller must call ``prof.step()`` once per training step for
-    :func:`profiled_step_count` steps.
+    ProfilerStep names are retained only as evidence, never interpreted as
+    training indices. Identity markers are nested inside shardscope/step.
     """
-    import torch
-    from torch.profiler import ProfilerActivity, profile, schedule
+    events = json.loads(Path(path).read_text())["traceEvents"]
+    mapping = []
+    for step in expected:
+        identities = [
+            (i, e)
+            for i, e in enumerate(events)
+            if e.get("ph") == "X" and e.get("name") == f"shardscope/training_step/{step}"
+        ]
+        if len(identities) != 1:
+            raise ConfigError(f"{path.name}: expected one identity marker for training step {step}")
+        identity_index, identity = identities[0]
 
-    target = Path(trace_dir)
-    activities = [ProfilerActivity.CPU]
-    if torch.cuda.is_available():
-        activities.append(ProfilerActivity.CUDA)
+        def contains(event, identity=identity):
+            return (
+                event.get("ph") == "X"
+                and event.get("pid") == identity.get("pid")
+                and event.get("tid") == identity.get("tid")
+                and event["ts"] <= identity["ts"]
+                and event["ts"] + event["dur"] >= identity["ts"] + identity["dur"]
+            )
 
-    def export(prof: Any) -> None:
-        target.mkdir(parents=True, exist_ok=True)
-        prof.export_chrome_trace(str(target / trace_filename(rank)))
+        parents = [
+            (i, e)
+            for i, e in enumerate(events)
+            if e.get("name") == "shardscope/step" and contains(e)
+        ]
+        profiler = [
+            (i, e)
+            for i, e in enumerate(events)
+            if str(e.get("name", "")).startswith("ProfilerStep#") and contains(e)
+        ]
+        if len(parents) != 1 or len(profiler) != 1:
+            raise ConfigError(f"{path.name}: ambiguous or missing parent marker for step {step}")
+        mapping.append(
+            dict(
+                rank=rank,
+                training_step=step,
+                trace_file=path.name,
+                step_event_index=parents[0][0],
+                identity_event_index=identity_index,
+                profiler_step_event_index=profiler[0][0],
+                profiler_step_name=profiler[0][1]["name"],
+            )
+        )
+    actual = [
+        e
+        for e in events
+        if e.get("ph") == "X" and str(e.get("name", "")).startswith("shardscope/training_step/")
+    ]
+    if len(actual) != len(mapping):
+        raise ConfigError(f"{path.name}: unexpected training identity markers")
+    return mapping
 
-    return profile(
-        activities=activities,
-        schedule=schedule(
-            wait=SCHEDULE.wait,
-            warmup=SCHEDULE.warmup,
-            active=SCHEDULE.active,
-            repeat=SCHEDULE.repeat,
-        ),
-        on_trace_ready=export,
-        record_shapes=RECORD_SHAPES,
-        profile_memory=PROFILE_MEMORY,
-        with_stack=WITH_STACK,
+
+class CaptureHooks(Uninstrumented):
+    """Simple Class to store extra methods the training loop calls"""
+
+    def __init__(self, settings, activities, stage, rank=0, profiler_factory=None):
+        self.settings, self.stage, self.rank = settings, stage, rank
+        self.trace_files, self.step_map, self.pending = [], [], []
+        self.schedule = torch.profiler.schedule(
+            **{k: getattr(settings, k) for k in ("wait", "warmup", "active", "repeat")}
+        )
+        factory = profiler_factory or torch.profiler.profile
+        self.profiler = factory(
+            activities=activities,
+            schedule=self.schedule,
+            on_trace_ready=self.export,
+            **{
+                k: getattr(settings, k)
+                for k in ("record_shapes", "profile_memory", "with_stack", "with_flops")
+            },
+        )
+
+    def training_context(self):
+        return self.profiler
+
+    def phase(self, name):
+        return torch.profiler.record_function(f"shardscope/{name}")
+
+    @contextmanager
+    def step_context(self, step):
+        action = self.profiler.current_action
+        if action in (
+            torch.profiler.ProfilerAction.RECORD,
+            torch.profiler.ProfilerAction.RECORD_AND_SAVE,
+        ):
+            self.pending.append(step)
+        with self.phase("step"), self.phase(f"training_step/{step}"):
+            yield
+
+    def after_step(self, step, device):
+        self.profiler.step()
+
+    def export(self, profiler):
+        name = f"trace-{len(self.trace_files):05d}.json"
+        path = self.stage / name
+        profiler.export_chrome_trace(str(path))
+        mapped = map_trace(path, self.pending, self.rank)
+        if not mapped:
+            raise ConfigError("capture cycle exported no training step markers")
+        self.step_map.extend(mapped)
+        self.trace_files.append(name)
+        self.pending.clear()
+
+
+def rank_provenance(rank=0, local_rank=0, world_size=1):
+    return dict(
+        artifact_schema=1,
+        rank=rank,
+        local_rank=local_rank,
+        world_size=world_size,
+        hostname=socket.gethostname(),
+        pid=os.getpid(),
     )
+
+
+def write_recording(
+    stage,
+    config,
+    records,
+    device,
+    *,
+    profiled,
+    capture=None,
+    config_file=None,
+    rank=0,
+    local_rank=0,
+    world_size=1,
+):
+    extra = config.to_dict()
+    extra.pop("capture", None)
+    extra.update(rank_provenance(rank, local_rank, world_size))
+    extra.update(
+        device_requested=config.device,
+        device_resolved=str(device),
+        synchronized=config.synchronize,
+        config_file=config_file,
+        profiled=profiled,
+        source="shardscope.capture" if profiled else "shardscope.ddp",
+        work_scope="per_rank",
+        global_batch_size=config.batch_size * world_size,
+        fixture_model="synthetic-cnn-v1",
+        fixture_dtype=str(torch.get_default_dtype()),
+        input_shape=[1, 28, 28],
+        samples_scope="global",
+        rank_samples=len(range(rank, config.samples, world_size)),
+        data_partition={"kind": "strided", "start": rank, "stride": world_size},
+    )
+    if capture is not None:
+        extra["capture"] = capture
+    environment = capture_environment().with_extra(**extra)
+    (stage / "steps.csv").write_text(step_csv_text(records))
+    (stage / "environment.json").write_text(environment.to_json() + "\n")
+    (stage / "summary.json").write_text(json.dumps(summarize(records), indent=2) + "\n")
+
+
+def profile_run(
+    config,
+    destination,
+    *,
+    config_file=None,
+    rank=0,
+    local_rank=0,
+    world_size=1,
+    model_wrapper=None,
+    profiler_factory=None,
+    setup_guard=None,
+    batch_iterator=None,
+    batch_source_metadata=None,
+):
+    config, device, activities = validate_capture(config)
+    with staged_run(destination) as stage:
+        hooks = CaptureHooks(config.capture, activities, stage, rank, profiler_factory)
+        records = run_training(
+            steps=config.steps,
+            batch_size=config.batch_size,
+            device=str(device),
+            seed=config.seed,
+            data_residency=config.data_residency,
+            synchronize=config.synchronize,
+            n_samples=config.samples,
+            learning_rate=config.learning_rate,
+            instrumentation=hooks,
+            rank=rank,
+            world_size=world_size,
+            model_wrapper=model_wrapper,
+            setup_guard=setup_guard,
+            batch_iterator=batch_iterator,
+        )
+        if (
+            len(hooks.trace_files) != config.capture.repeat
+            or hooks.pending
+            or len(hooks.step_map) != config.capture.active * config.capture.repeat
+        ):
+            raise ConfigError("profiler did not export every configured capture cycle")
+        capture = asdict(config.capture)
+        capture.update(
+            device_resolved=str(device),
+            trace_files=hooks.trace_files,
+            step_map=hooks.step_map,
+            step_map_schema=1,
+            data_wait=(
+                "host iterator next(); opt-in batch source"
+                if batch_iterator is not None
+                else "not_recorded: synthetic tensor indexing; no loader iterator"
+            ),
+        )
+        if batch_source_metadata is not None:
+            capture["batch_source"] = dict(batch_source_metadata)
+        write_recording(
+            stage,
+            config,
+            records,
+            device,
+            profiled=True,
+            capture=capture,
+            config_file=config_file,
+            rank=rank,
+            local_rank=local_rank,
+            world_size=world_size,
+        )
+    return Path(destination)

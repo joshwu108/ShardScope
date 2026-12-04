@@ -1,28 +1,11 @@
-"""Which of the PRD's report fields a loaded run actually contains.
+"""Describe report-field availability using recorded artifacts.
 
-PRD v2.0 section 5 lists the core report fields: ``step_time_ms``,
-``data_wait_ms``, ``h2d_copy_ms``, ``gpu_activity``,
-``collective_activity``, ``per_rank_step_ms``, ``suspected_bottleneck``,
-``confidence_or_visibility``, ``evidence_refs``, ``profiled`` and
-``run_manifest``. Today's artifact triple carries three of them. This
-module answers, per field and *from the artifacts alone*, which of three
-things is true:
+``recorded`` means the run contains the field. ``not_recorded`` means capture
+or analysis did not produce it. ``not_observed`` means the recorded environment
+or data residency could not produce the activity.
 
-``recorded``
-    the run wrote it down, and the report shows the recorded value;
-``not_recorded``
-    nothing captured it -- usually because the capture or rule that would
-    produce it is unimplemented, and in several cases because the decision
-    defining it is still open (the detail names the GATE);
-``not_observed``
-    the run's own environment could not have produced it -- no CUDA device
-    for kernel activity, fewer than two for collectives, no per-step
-    host-to-device copy under device residency.
-
-The distinction is the point. "Nobody measured this yet" and "this machine
-cannot measure this" are different facts, and neither one is zero (PRD v2.0
-section 8 "Guardrails"). Nothing here interprets a measurement, applies a
-threshold or attributes an event: those are student-owned (GATE 4.1, 4.2).
+Absent measurements never become zero. This module reports availability only;
+it does not infer bottlenecks, apply thresholds, or assign confidence levels.
 """
 
 from __future__ import annotations
@@ -30,8 +13,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from shardscope.artifacts import ENVIRONMENT_JSON, STEPS_CSV, SUMMARY_JSON, RunArtifacts
+from shardscope.artifacts import (
+    ENVIRONMENT_JSON,
+    STEPS_CSV,
+    SUMMARY_JSON,
+    RunArtifacts,
+    checked_analysis,
+)
+from shardscope.attribution import (
+    ATTRIBUTED_KERNEL_METRIC,
+    ATTRIBUTED_TRANSFER_METRIC,
+    ATTRIBUTION_SCHEMA,
+    TRANSFER_OVERLAP_METRIC,
+)
 from shardscope.env import NOT_OBSERVED, distributed_capable
+from shardscope.rules import TRIGGERED_STATUSES
 
 __all__ = [
     "NOT_OBSERVED",
@@ -48,7 +44,7 @@ RECORDED = "recorded"
 #: Nothing captured the field. Not zero, and not a statement about the host.
 NOT_RECORDED = "not_recorded"
 
-#: PRD v2.0 section 5 "Core report fields", in the order the PRD lists them.
+#: Stable display order for report-field availability.
 REPORT_FIELDS = (
     "step_time_ms",
     "data_wait_ms",
@@ -81,8 +77,185 @@ class FieldStatus:
 
 
 def field_statuses(run: RunArtifacts) -> tuple[FieldStatus, ...]:
-    """Status for every PRD v2.0 section 5 core report field, in PRD order."""
-    return tuple(_STATUS_BUILDERS[field](run) for field in REPORT_FIELDS)
+    """Availability of each report field in display order."""
+    analysis = checked_analysis(run)
+    statuses = {field: _STATUS_BUILDERS[field](run) for field in REPORT_FIELDS}
+    if analysis is None:
+        return tuple(statuses.values())
+    for name in sorted({name for row in analysis["steps"] for name in row["measurements"]}):
+        values = [
+            row["measurements"][name] for row in analysis["steps"] if name in row["measurements"]
+        ]
+        recorded = sum(value["status"] == RECORDED for value in values)
+        state = (
+            RECORDED
+            if recorded
+            else (
+                NOT_OBSERVED if all(v["status"] == NOT_OBSERVED for v in values) else NOT_RECORDED
+            )
+        )
+        if name == ATTRIBUTED_KERNEL_METRIC:
+            kind = _attribution_coverage(values)
+        elif name == ATTRIBUTED_TRANSFER_METRIC:
+            kind = _transfer_coverage(values)
+        elif name == TRANSFER_OVERLAP_METRIC:
+            kind = (
+                "transfer/compute overlap: intersection of the step's attributed gpu_memcpy "
+                "union with the compute-class kernel union on the same device and clock; "
+                "unavailable, not zero, when no compute kernel was collected on the device. "
+            )
+        elif name.startswith("host_"):
+            kind = "host ranges, not GPU execution or idle time. "
+        else:
+            kind = "device timing requires validated device evidence. "
+        detail = (
+            f"analysis.json: {recorded}/{len(values)} step(s) recorded in ms; "
+            + kind
+            + " ".join(dict.fromkeys(v["reason"] for v in values))
+        )
+        statuses[name] = FieldStatus(name, state, detail)
+    for old, explicit in (
+        ("data_wait_ms", "host_data_wait_ms"),
+        ("h2d_copy_ms", "host_h2d_ms"),
+        ("gpu_activity", "device_busy_ms"),
+        ("collective_activity", "device_collective_ms"),
+    ):
+        if explicit in statuses:
+            value = statuses[explicit]
+            statuses[old] = FieldStatus(
+                old, value.state, f"See explicit {explicit}: {value.detail}"
+            )
+    if ATTRIBUTED_TRANSFER_METRIC in statuses and "h2d_copy_ms" in statuses:
+        current = statuses["h2d_copy_ms"]
+        statuses["h2d_copy_ms"] = FieldStatus(
+            current.field,
+            current.state,
+            current.detail
+            + f" Device copy ranges attributed per step exist as {ATTRIBUTED_TRANSFER_METRIC} "
+            "(direction in its coverage); they are device activity, not host copy-call time.",
+        )
+    block = analysis.get("kernel_attribution")
+    if isinstance(block, dict) and block.get("schema") == ATTRIBUTION_SCHEMA:
+        statuses["collective_activity"] = _collective_from_attribution(block)
+    if ATTRIBUTED_KERNEL_METRIC in statuses and "gpu_activity" in statuses:
+        # Total busy time stays unavailable; the attributed subset is a
+        # separate, partial field and is pointed to rather than substituted.
+        current = statuses["gpu_activity"]
+        statuses["gpu_activity"] = FieldStatus(
+            current.field,
+            current.state,
+            current.detail
+            + f" A partial per-step kernel figure exists as {ATTRIBUTED_KERNEL_METRIC}; "
+            "it is not total device busy time.",
+        )
+    refs = [
+        ref
+        for row in analysis["steps"]
+        for value in row["measurements"].values()
+        for ref in value["evidence"]
+    ]
+    statuses["evidence_refs"] = FieldStatus(
+        "evidence_refs",
+        RECORDED if refs else NOT_RECORDED,
+        "analysis.json evidence uses source filename and original event-array index; "
+        "source digests and targets checked.",
+    )
+    statuses["per_rank_step_ms"] = FieldStatus(
+        "per_rank_step_ms",
+        RECORDED,
+        f"steps.csv durations for explicit rank {analysis['rank']}; "
+        "no cross-machine clock alignment.",
+    )
+    possible = any(f["status"] in TRIGGERED_STATUSES for f in analysis["findings"])
+    statuses["suspected_bottleneck"] = FieldStatus(
+        "suspected_bottleneck",
+        RECORDED if possible else NOT_RECORDED,
+        (
+            "Diagnostic rules are unconfigured; no threshold was supplied."
+            if analysis["rule_config"] is None
+            else "Persisted configured comparisons over host ranges; a triggered status "
+            "(for example possible input waiting) does not establish GPU starvation. "
+            "No calibrated confidence or confirmed root cause. See: shardscope findings."
+        ),
+    )
+    return tuple(statuses.values())
+
+
+def _attribution_coverage(values: list[dict[str, Any]]) -> str:
+    """Spell attribution coverage from the persisted per-step coverage blocks."""
+    by_trace: dict[str, tuple[int, int]] = {}
+    for value in values:
+        coverage = value.get("coverage")
+        scope = value.get("scope", "")
+        trace = next((part[6:] for part in scope.split("; ") if part.startswith("trace=")), None)
+        if isinstance(coverage, dict) and trace is not None:
+            by_trace[trace] = (
+                coverage.get("trace_attributed_kernel_events", 0),
+                coverage.get("trace_kernel_events", 0),
+            )
+    attributed = sum(a for a, _ in by_trace.values())
+    total = sum(t for _, t in by_trace.values())
+    return (
+        "attributed kernel time: per-device interval union of kernel ranges tied to a step by "
+        "host launch correlation; not utilization, step latency or total device busy time. "
+        f"Coverage: {attributed}/{total} kernel event(s) attributed across "
+        f"{len(by_trace)} analyzed trace(s). "
+    )
+
+
+def _transfer_coverage(values: list[dict[str, Any]]) -> str:
+    by_trace: dict[str, tuple[int, int]] = {}
+    directions: dict[str, int] = {}
+    for value in values:
+        coverage = value.get("coverage")
+        scope = value.get("scope", "")
+        trace = next((part[6:] for part in scope.split("; ") if part.startswith("trace=")), None)
+        if isinstance(coverage, dict) and trace is not None:
+            by_trace[trace] = (
+                coverage.get("trace_attributed_transfer_events", 0),
+                coverage.get("trace_transfer_events", 0),
+            )
+            for direction, entry in (coverage.get("directions") or {}).items():
+                directions[direction] = directions.get(direction, 0) + entry.get("events", 0)
+    attributed = sum(a for a, _ in by_trace.values())
+    total = sum(t for _, t in by_trace.values())
+    spelled = ", ".join(f"{k} {v}" for k, v in directions.items() if v) or "none"
+    return (
+        "attributed transfer time: per-device interval union of gpu_memcpy ranges tied to a "
+        "step by host copy-call correlation; device activity, not host copy-call time, not "
+        f"bandwidth. Coverage: {attributed}/{total} gpu_memcpy event(s) attributed across "
+        f"{len(by_trace)} analyzed trace(s); attributed directions: {spelled}. "
+    )
+
+
+def _collective_from_attribution(block: dict[str, Any]) -> FieldStatus:
+    """Window-level collective classification from the persisted attribution block."""
+    kernels = 0
+    candidates = 0
+    devices = set()
+    for name, result in block["traces"].items():
+        for entry in result["devices"]:
+            kernels += len(entry["collective_kernel_event_indices"])
+            candidates += len(entry["candidate_kernel_event_indices"])
+            if entry["collective_kernel_event_indices"]:
+                devices.add((name, entry["device"]))
+    if not kernels:
+        return FieldStatus(
+            "collective_activity",
+            NOT_RECORDED,
+            "analysis.json classified no kernel as a collective (NCCL device-kernel name plus a "
+            f"launch inside a c10d:: op); {candidates} candidate(s) carried one signal only. "
+            "Per-step collective time is not attributed in any case.",
+        )
+    return FieldStatus(
+        "collective_activity",
+        RECORDED,
+        f"analysis.json: {kernels} collective kernel(s) classified on {len(devices)} "
+        f"trace/device pair(s), with {candidates} candidate(s) excluded. Recorded as "
+        "window-level per-device unions and their intersection with compute kernels in "
+        "kernel_attribution.device_activity; not attributed to steps, and a collective "
+        "kernel's duration includes waiting for peer ranks, so it is not network time.",
+    )
 
 
 def _step_time_ms(run: RunArtifacts) -> FieldStatus:
@@ -105,11 +278,8 @@ def _data_wait_ms(run: RunArtifacts) -> FieldStatus:
     return FieldStatus(
         "data_wait_ms",
         NOT_RECORDED,
-        "No loader-wait measurement exists in this run. The bounded profiler "
-        "capture that would produce one is unimplemented (GATE 2.1 schedule, "
-        "GATE 2.2 activity set, GATE 2.3 marker names), and what the field means "
-        "operationally -- time inside the load_data marker, or time the host "
-        "blocks on the loader iterator -- is GATE 3.2, an open student decision.",
+        "No persisted host loader-wait measurement exists in this run. The measurement contract "
+        "uses explicit mapped host ranges; run offline analysis with a producer mapping.",
     )
 
 
@@ -121,8 +291,8 @@ def _h2d_copy_ms(run: RunArtifacts) -> FieldStatus:
             NOT_OBSERVED,
             "This run used data_residency=device, which pre-places the whole "
             "dataset on the device, so no per-step host-to-device copy exists to "
-            "measure. The field is structurally absent rather than small "
-            "(GATE 1.2 keeps both residency modes available on purpose).",
+            "measure. This data residency makes the field structurally absent, "
+            "rather than a measured duration of zero.",
         )
     if len(residencies) > 1:
         return FieldStatus(
@@ -138,8 +308,8 @@ def _h2d_copy_ms(run: RunArtifacts) -> FieldStatus:
         NOT_RECORDED,
         "This run used data_residency=host, so a per-step host-to-device copy "
         "does happen, but nothing measured it separately from the step: the "
-        "profiler capture is unimplemented (GATE 2.1-2.3) and the per-step row "
-        "schema that would carry it is GATE 3.1.",
+        "run has no persisted host or device copy measurement. Offline analysis requires "
+        "explicit phase markers and step mapping.",
     )
 
 
@@ -162,8 +332,8 @@ def _gpu_activity(run: RunArtifacts) -> FieldStatus:
         "gpu_activity",
         NOT_RECORDED,
         f"This run recorded {count} CUDA device(s), so kernel activity was "
-        "observable in principle, but no trace was captured: the bounded capture "
-        "is unimplemented (GATE 2.1-2.3) and its trace layout is GATE 2.4.",
+        "observable in principle, but no persisted device timing is attached. Device events "
+        "require validated activity classification and step attribution.",
     )
 
 
@@ -179,16 +349,15 @@ def _collective_activity(run: RunArtifacts) -> FieldStatus:
             NOT_OBSERVED,
             f"This run's {ENVIRONMENT_JSON} records {count} CUDA device(s); a real "
             "DDP/NCCL job needs at least two. No collective could have been "
-            "observed, and PRD v2.0 section 8 forbids reporting distributed "
-            "results from a host that did not run them.",
+            "observed. Distributed measurements require "
+            "a host that actually ran the distributed workload.",
         )
     return FieldStatus(
         "collective_activity",
         NOT_RECORDED,
-        f"This run recorded {count} CUDA device(s), but it is a single-device run "
-        "with no collective capture: DDP tracing is a Weeks 5-6 deliverable and is "
-        "unimplemented (GATE 5.1 synchronization strategy, GATE 5.2 straggler "
-        "injection). Overlapping collectives must never be summed into step time.",
+        f"This run recorded {count} CUDA device(s), but no persisted collective measurement "
+        "is attached. Device inventory does not establish collective execution. "
+        "Overlapping collectives must never be summed into step time.",
     )
 
 
@@ -196,9 +365,10 @@ def _per_rank_step_ms(run: RunArtifacts) -> FieldStatus:
     return FieldStatus(
         "per_rank_step_ms",
         NOT_RECORDED,
-        f"{STEPS_CSV} carries no rank column: this is a single-device run. "
-        "Per-rank alignment arrives with the DDP block (Weeks 5-6), which is "
-        "unimplemented and hardware-gated.",
+        f"{STEPS_CSV} carries no rank column and no validated analysis supplies explicit rank "
+        "identity. No cross-rank measurement is inferred from directory names; compare the "
+        "ranks of one launch with 'shardscope ranks --root DIR', which writes ranks.json "
+        "beside the rank directories.",
     )
 
 
@@ -206,9 +376,8 @@ def _suspected_bottleneck(run: RunArtifacts) -> FieldStatus:
     return FieldStatus(
         "suspected_bottleneck",
         NOT_RECORDED,
-        "No diagnosis is attached to this run. The rule engine is unimplemented, "
-        "and its thresholds are GATE 4.1 -- a student-owned decision. This report "
-        "presents recorded measurements only; it does not attribute a cause.",
+        "No persisted diagnosis is attached to this run. Explicit thresholds and resolving "
+        "host-wait evidence are required; this report does not run analysis.",
     )
 
 
@@ -216,9 +385,8 @@ def _confidence_or_visibility(run: RunArtifacts) -> FieldStatus:
     return FieldStatus(
         "confidence_or_visibility",
         NOT_RECORDED,
-        "No confidence label is attached to this run. The vocabulary a rule may "
-        "emit, and the evidence each level requires, is GATE 4.2 -- a "
-        "student-owned decision this report must not pre-empt by inventing one.",
+        "No calibrated confidence label is attached to this run. Availability and explicit "
+        "configured comparisons do not establish a confidence score or confirmed cause.",
     )
 
 
@@ -229,10 +397,9 @@ def _evidence_refs(run: RunArtifacts) -> FieldStatus:
             "evidence_refs",
             NOT_RECORDED,
             "Trace file(s) are present in the run directory -- "
-            f"{', '.join(traces)} -- but this report does not read them: the trace "
-            "parser is unimplemented and the event schema it would key off is "
-            "GATE 2.3/3.1. They are listed so the evidence is not lost, not "
-            "interpreted.",
+            f"{', '.join(traces)} -- but this report does not read them for new timings. "
+            "No validated analysis.json is attached. Listing a trace does not imply "
+            "it has been analyzed.",
         )
     return FieldStatus(
         "evidence_refs",
@@ -249,24 +416,22 @@ def _profiled(run: RunArtifacts) -> FieldStatus:
             "profiled",
             NOT_RECORDED,
             f"extra.profiled is absent from {ENVIRONMENT_JSON}, so whether the "
-            "profiler was attached is unknown for this run. Requirement SS-04 "
-            "separates diagnostic from throughput figures, and an unknown status "
-            "cannot be read as either one.",
+            "profiler was attached is unknown for this run. These timings cannot "
+            "be classified as diagnostic or throughput measurements.",
         )
     if status:
         return FieldStatus(
             "profiled",
             RECORDED,
-            "extra.profiled is true: these are diagnostic figures carrying "
-            "profiler overhead. Requirement SS-04 forbids quoting them as "
-            "throughput results.",
+            "extra.profiled is true: these diagnostic timings include profiler "
+            "overhead and cannot be quoted as throughput results.",
         )
     return FieldStatus(
         "profiled",
         RECORDED,
         "extra.profiled is false: no profiler was attached. These step times still "
         "come from a timed fixture run, not from the warm repeated benchmark "
-        "harness (GATE 7.1, unimplemented), so they are not throughput results "
+        "harness (benchmark methodology not implemented), so they are not throughput results "
         "either.",
     )
 
@@ -279,10 +444,7 @@ def _run_manifest(run: RunArtifacts) -> FieldStatus:
         "run_manifest",
         RECORDED,
         f"Provenance for this run is {ENVIRONMENT_JSON} (a RunEnvironment dump plus "
-        f"the run's settings). Artifacts found: {', '.join(present)}. PRD v2.0 "
-        "section 11 names run.json for this role; the producer writes "
-        f"{ENVIRONMENT_JSON} today, and this report reads what exists rather than "
-        "renaming it.",
+        f"the run's settings). Artifacts found: {', '.join(present)}.",
     )
 
 
@@ -332,7 +494,7 @@ def _no_inventory_detail(problem: str) -> str:
         f"This run did not record a readable CUDA device inventory: {problem}. "
         "Whether this activity could have been observed therefore cannot be "
         "judged from the run's own provenance, and nothing captured it either "
-        "(the bounded capture is unimplemented, GATE 2.1-2.3). Treating the "
+        "(no persisted device measurement is attached). Treating the "
         "absent inventory as zero devices would state a fact the run never "
         "recorded."
     )

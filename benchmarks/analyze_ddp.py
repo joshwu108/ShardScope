@@ -5,7 +5,7 @@
 Reads every ``<run_id>/result.json`` under the root, groups unprofiled
 windows by variant and GPU count, and computes the weak-scaling table and
 baseline-versus-candidate differences with :mod:`shardscope.ddp_metrics`.
-Profiled runs are analyzed separately with :mod:`shardscope.parse` and never
+Profiled runs are analyzed separately with :mod:`shardscope.ddp_trace` and never
 enter the throughput tables (requirement SS-04). Runs without a
 ``result.json`` are listed as excluded, not dropped.
 
@@ -24,10 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from shardscope.ddp_metrics import relative_change, scaling_table, speedup, summarize_values
-from shardscope.parse import analyze_trace
+from shardscope.ddp_trace import analyze_trace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from train_ddp import compare_loss_trajectories  # noqa: E402  (examples/ is a script dir)
+from train_ddp_resnet50 import compare_loss_trajectories  # noqa: E402  (examples/ is a script dir)
 
 RESULT_JSON = "result.json"
 

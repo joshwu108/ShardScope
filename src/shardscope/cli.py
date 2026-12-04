@@ -1,27 +1,17 @@
 """Command-line entry point for ShardScope.
 
-Subcommand split mirrors PRD requirement SS-04: diagnostic (profiled) runs
-and throughput (unprofiled) benchmarks are different commands, and their
-numbers are never presented as interchangeable.
+``env`` captures reproducibility metadata, ``validate`` checks recorded run
+artifacts, and ``report`` renders HTML, JSON or CSV without adding measurements.
 
-    shardscope env                 # reproducibility snapshot (implemented)
-    shardscope report ...          # render HTML/JSON/CSV from a run (implemented)
-    shardscope profile ...         # bounded profiled diagnostic run (Week 2-3)
-    shardscope bench ...           # warm, unprofiled throughput run (Week 3-7)
-    shardscope compare ...         # before/after with variance (Week 7)
-
-``report`` renders the artifacts a run already wrote -- the per-step CSV,
-the provenance dump and the recorded statistics -- and states, field by
-field, what the run does *not* contain and why. It adds no measurement: the
-profiled per-step schema is GATE 3.1/3.2 and has no reader yet, so a CSV
-carrying those columns is refused rather than partially rendered.
-
-``profile``, ``bench`` and ``compare`` are declared but unimplemented. The
-argument names come from PRD v2.0 section 11, so ``--help`` documents the
-agreed interface target; invoking one exits non-zero and names the decision
-it waits on, rather than pretending to work. Memory Lab commands
-(``memory-sweep``, ``memory-report``) are deliberately absent: PRD v2.0
-section 10 gates that whole block on a Week 7 review that has not happened.
+``profile`` captures diagnostic traces; ``bench`` measures unprofiled windows
+and ``compare`` reports descriptive differences with significance unconfigured.
+``analyze`` persists offline host-range analysis using explicit step mappings;
+``ranks`` persists the cross-rank step comparison of one torchrun launch.
+``rules`` lists the diagnostic rules ``analyze`` and ``ranks`` can evaluate and
+their evidence requirements; ``findings`` shows the findings a persisted
+analysis.json or ranks.json holds.
+Diagnostic and throughput measurements remain separate commands.
+Memory sweeps are outside the current command interface.
 """
 
 from __future__ import annotations
@@ -30,14 +20,13 @@ import argparse
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from shardscope import __version__
 from shardscope.artifacts import load_run
 from shardscope.env import capture_environment
-from shardscope.errors import BlockedOnDecisionError, ShardScopeError
+from shardscope.errors import ShardScopeError, ValidationError
 from shardscope.report import (
     DEFAULT_MAX_ROWS,
     REPORT_FORMATS,
@@ -45,6 +34,7 @@ from shardscope.report import (
     render,
     write_report,
 )
+from shardscope.validate import validate_run
 
 #: Exit code for "the reader of our stdout pipe hung up": 128 + SIGPIPE, the
 #: shell convention. Distinct from 2 (the user's mistake) and 0 (success), so
@@ -52,93 +42,8 @@ from shardscope.report import (
 EXIT_BROKEN_PIPE = 141
 
 
-@dataclass(frozen=True)
-class Option:
-    """One declared command-line option for a not-yet-implemented command."""
-
-    flag: str
-    metavar: str
-    help: str
-
-
-@dataclass(frozen=True)
-class PendingCommand:
-    """A command that exists as an interface target but cannot run yet.
-
-    ``blocked_on`` must name the specific open decision, not just say
-    "unimplemented": the difference between "nobody has written this" and
-    "this is waiting on a measurement contract the student owns" is the
-    whole point of the PRD v2.0 section 13 approval gate.
-    """
-
-    name: str
-    week: str
-    summary: str
-    blocked_on: str
-    options: tuple[Option, ...] = field(default_factory=tuple)
-
-    @property
-    def help(self) -> str:
-        return f"{self.summary} (not implemented; Week {self.week})"
-
-    def message(self) -> str:
-        return (
-            f"'{self.name}' is not implemented yet -- it is a Week {self.week} "
-            f"deliverable. Blocked on: {self.blocked_on}"
-        )
-
-
-_CONFIG_OPTION = Option(
-    "--config", "FILE", "JSON run config; see shardscope.config for the validated keys"
-)
-
-PENDING_COMMANDS: tuple[PendingCommand, ...] = (
-    PendingCommand(
-        name="profile",
-        week="2-3",
-        summary="bounded profiled diagnostic run",
-        blocked_on=(
-            "the capture contract in src/shardscope/capture.py -- the profiler "
-            "schedule (GATE 2.1), the activity set and extras (GATE 2.2) and the "
-            "record_function marker names every later rule keys off (GATE 2.3) "
-            "are student decisions"
-        ),
-        options=(
-            _CONFIG_OPTION,
-            Option("--out", "DIR", "per-run artifact directory to create"),
-        ),
-    ),
-    PendingCommand(
-        name="bench",
-        week="3-7",
-        summary="warm, never-profiled throughput run",
-        blocked_on=(
-            "the benchmark methodology in benchmarks/run_baseline.py -- warmup count, "
-            "repeat count and the test used to call a difference real (GATE 7.1) are "
-            "student decisions"
-        ),
-        options=(
-            _CONFIG_OPTION,
-            Option("--out", "DIR", "unprofiled benchmark record to write"),
-        ),
-    ),
-    PendingCommand(
-        name="compare",
-        week="7",
-        summary="before/after comparison of two unprofiled runs",
-        blocked_on=(
-            "the same GATE 7.1 methodology decision as 'bench': without an agreed "
-            "variance test this command could only report a percentage it cannot "
-            "defend"
-        ),
-        options=(
-            Option("--baseline", "DIR", "unprofiled baseline run directory"),
-            Option("--candidate", "DIR", "unprofiled candidate run directory"),
-        ),
-    ),
-)
-
-_PENDING_BY_NAME = {command.name: command for command in PENDING_COMMANDS}
+# Retained as an empty compatibility export; all declared commands now execute.
+PENDING_COMMANDS: tuple = ()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,13 +66,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="output format (default: text)",
     )
 
+    validate_cmd = sub.add_parser(
+        "validate",
+        help="check that a run directory can be reported; writes nothing",
+        description=(
+            "Load a run directory exactly as 'report' does and say whether that worked, "
+            "what the run records and what it does not. Renders nothing and writes "
+            "nothing. Exit 0 for a loadable run whose artifacts agree; exit 2 when the "
+            "directory will not load or summary.json and steps.csv disagree about the "
+            "step count."
+        ),
+    )
+    validate_cmd.add_argument(
+        "--run",
+        metavar="DIR",
+        type=Path,
+        required=True,
+        help="run directory holding steps.csv and environment.json",
+    )
+    validate_cmd.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help=(
+            "output format (default: text). json always writes a document to stdout, "
+            "with ok=false and the error on a failure, and still exits 2"
+        ),
+    )
+
     report_cmd = sub.add_parser(
         "report",
         help="render a recorded run as HTML, JSON or CSV",
         description=(
             "Render the artifacts a run directory already contains. Shows the "
             "recorded provenance, statistics and per-step rows, and states which "
-            "PRD v2.0 section 5 report fields the run does not contain, with the "
+            "report fields the run does not contain, with the "
             "reason for each. Computes no new measurement."
         ),
     )
@@ -203,17 +136,101 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    for command in PENDING_COMMANDS:
-        # Options are declared but optional: the command cannot run either
-        # way, so demanding its arguments would only obscure the real reason
-        # it refuses.
-        pending = sub.add_parser(
-            command.name,
-            help=command.help,
-            description=f"{command.summary}. NOT IMPLEMENTED. {command.blocked_on}.",
-        )
-        for option in command.options:
-            pending.add_argument(option.flag, metavar=option.metavar, help=option.help)
+    profile = sub.add_parser("profile", help="bounded profiled diagnostic run")
+    profile.add_argument("--config", type=Path, required=True)
+    profile.add_argument("--out", type=Path, required=True)
+
+    bench = sub.add_parser("bench", help="unprofiled completed-work benchmark")
+    bench.add_argument("--config", type=Path, required=True)
+    bench.add_argument("--out", type=Path, required=True)
+    bench.add_argument("--warmup", type=int, required=True)
+    bench.add_argument("--repeat", type=int, required=True)
+    bench.add_argument("--measured-steps", type=int, required=True)
+    compare = sub.add_parser("compare", help="descriptive benchmark comparison")
+    compare.add_argument("--baseline", type=Path, required=True)
+    compare.add_argument("--candidate", type=Path, required=True)
+
+    from shardscope.analysis import add_arguments
+
+    analyze = sub.add_parser("analyze", help="analyze saved traces with explicit step mappings")
+    add_arguments(analyze)
+
+    from shardscope.ranks import add_arguments as add_rank_arguments
+
+    ranks_cmd = sub.add_parser(
+        "ranks",
+        help="compare the recorded step durations of one torchrun launch across its ranks",
+        description=(
+            "Read every rank-NNNNN run directory under --root, check that the ranks recorded "
+            "compatible work, align their steps.csv rows by training step and persist the "
+            "comparison as ranks.json beside them. Durations are compared on each rank's own "
+            "clock; no timestamp is compared across machines and no straggler is named. Rank "
+            "directories are never modified."
+        ),
+    )
+    add_rank_arguments(ranks_cmd)
+
+    rules_cmd = sub.add_parser(
+        "rules",
+        help="list the diagnostic rules analyze and ranks can evaluate and their evidence",
+        description=(
+            "Describe every diagnostic rule: its stable id, the persisted measurements it "
+            "needs, the thresholds it takes (with units and ranges), the statuses it can "
+            "emit, and what to look at next. Thresholds are caller configuration; nothing "
+            "here is a calibrated default. Reads no run and writes nothing."
+        ),
+    )
+    rules_cmd.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="output format (default: text)",
+    )
+
+    findings_cmd = sub.add_parser(
+        "findings",
+        help="show the diagnostic findings a run's analysis.json already holds",
+        description=(
+            "Read a run and its persisted analysis.json (validated against its sources, "
+            "as 'report' does) and summarize the findings per rule: status counts, the "
+            "steps that fired, the compared values and the evidence references. Evaluates "
+            "no rule and reads no trace for new timing; exit 2 when the run or its "
+            "sidecar will not load, 0 otherwise, whatever the findings say."
+        ),
+    )
+    target = findings_cmd.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "--run",
+        metavar="DIR",
+        type=Path,
+        help="run directory holding steps.csv, environment.json and analysis.json",
+    )
+    target.add_argument(
+        "--ranks",
+        metavar="DIR",
+        type=Path,
+        help="launch root holding rank-NNNNN directories and the ranks.json 'ranks' wrote",
+    )
+    findings_cmd.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="output format (default: text); json is the scripting interface",
+    )
+    findings_cmd.add_argument(
+        "--rule",
+        action="append",
+        metavar="RULE_ID",
+        default=None,
+        help="only this rule; repeat for several (ids: shardscope rules)",
+    )
+    findings_cmd.add_argument(
+        "--status",
+        action="append",
+        metavar="STATUS",
+        default=None,
+        help="only findings with this status; repeat for several. Counts stay complete",
+    )
 
     return parser
 
@@ -247,10 +264,149 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(env.to_json() if args.format == "json" else _render_env_text())
         return 0
 
+    if args.command == "validate":
+        return _run_validate(args)
+
     if args.command == "report":
         return _run_report(args)
 
-    raise BlockedOnDecisionError(_PENDING_BY_NAME[args.command].message())
+    if args.command == "analyze":
+        from shardscope.analysis import run_arguments
+
+        return run_arguments(args)
+
+    if args.command == "ranks":
+        from shardscope.ranks import run_arguments as run_rank_arguments
+
+        return run_rank_arguments(args)
+
+    if args.command == "rules":
+        return _run_rules(args)
+
+    if args.command == "findings":
+        return _run_findings(args)
+
+    if args.command == "profile":
+        from shardscope.capture import profile_run
+        from shardscope.config import load_run_config
+
+        try:
+            profile_run(load_run_config(args.config), args.out, config_file=str(args.config))
+        except (OSError, RuntimeError) as exc:
+            raise ShardScopeError(f"capture failed: {exc}. This run is not recorded.") from exc
+        print(f"wrote {args.out}")
+        return 0
+
+    if args.command == "bench":
+        from shardscope.benchmark import BenchmarkSettings, benchmark_run
+        from shardscope.config import load_run_config
+
+        try:
+            benchmark_run(
+                load_run_config(args.config),
+                BenchmarkSettings(args.warmup, args.repeat, args.measured_steps),
+                args.out,
+                config_file=str(args.config),
+            )
+        except (OSError, RuntimeError) as exc:
+            raise ShardScopeError(f"benchmark failed: {exc}") from exc
+        print(f"wrote {args.out / 'benchmark.json'}")
+        return 0
+
+    if args.command == "compare":
+        import json
+
+        from shardscope.benchmark import compare_benchmarks, load_benchmark
+
+        print(
+            json.dumps(
+                compare_benchmarks(load_benchmark(args.baseline), load_benchmark(args.candidate)),
+                indent=2,
+            )
+        )
+        return 0
+
+    raise ShardScopeError(f"unknown command: {args.command}")
+
+
+def _run_validate(args: argparse.Namespace) -> int:
+    """Describe one run directory without touching it.
+
+    Text mode follows the rest of the CLI: a failure is one ``error:`` line
+    on stderr and exit 2. JSON mode is for automation, so the document goes
+    to stdout whatever the outcome and the exit code carries the verdict;
+    an ``ok=false`` document with the error inside it is more useful to a
+    script than an empty stdout.
+    """
+    result = validate_run(args.run)
+    if args.format == "json":
+        sys.stdout.write(result.to_json())
+        return 0 if result.ok else 2
+    if not result.ok:
+        raise ValidationError(result.errors[0])
+    sys.stdout.write(result.to_text())
+    return 0
+
+
+def _run_rules(args: argparse.Namespace) -> int:
+    """Print the rule registry; the same text a finding's rule_id refers to."""
+    import json
+
+    from shardscope.rules import describe_rules
+
+    rules = describe_rules()
+    if args.format == "json":
+        print(json.dumps({"rules": rules}, indent=2, sort_keys=True))
+        return 0
+    lines = [
+        "diagnostic rules (per-rank rules are evaluated by 'shardscope analyze', cross-rank "
+        "rules by 'shardscope ranks'; thresholds are caller configuration, never calibrated "
+        "defaults)"
+    ]
+    for rule in rules:
+        lines.append("")
+        lines.append(f"{rule['rule_id']}  ({rule['granularity']}; {rule['evaluated_by']})")
+        lines.append(f"  {rule['description']}")
+        lines.append(f"  requires        {', '.join(rule['required_measurements'])}")
+        lines.append(f"  scope           {rule['scope']}")
+        for item in rule["config"]:
+            lines.append(
+                f"  --threshold     {item['key']}=<{item['type']}>  [{item['unit']}; "
+                f"{item['range']}]  {item['compares']}"
+            )
+        statuses = "; ".join(f"{k}: {v}" for k, v in rule["statuses"].items())
+        lines.append(f"  statuses        {statuses}")
+        lines.append(f"  interpretation  {rule['interpretation']}")
+        lines.append(f"  next            {rule['next_investigation']}")
+    print("\n".join(lines))
+    return 0
+
+
+def _run_findings(args: argparse.Namespace) -> int:
+    """Summarize persisted findings; loading failures exit 2 like 'report'."""
+    import json
+
+    from shardscope.findings import (
+        render_findings_text,
+        render_rank_findings_text,
+        summarize_findings,
+        summarize_rank_findings,
+    )
+
+    if args.ranks is not None:
+        summary = summarize_rank_findings(
+            args.ranks, rule_ids=args.rule or (), statuses=args.status or ()
+        )
+        render = render_rank_findings_text
+    else:
+        run = load_run(args.run)
+        summary = summarize_findings(run, rule_ids=args.rule or (), statuses=args.status or ())
+        render = render_findings_text
+    if args.format == "json":
+        sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        return 0
+    sys.stdout.write(render(summary))
+    return 0
 
 
 def _run_report(args: argparse.Namespace) -> int:

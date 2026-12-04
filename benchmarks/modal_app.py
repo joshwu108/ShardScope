@@ -35,7 +35,7 @@ APP_NAME = "shardscope-ddp"
 VOLUME_NAME = "shardscope-ddp-runs"
 VOLUME_MOUNT = "/vol"
 REMOTE_RUNS_ROOT = f"{VOLUME_MOUNT}/runs"
-REMOTE_TRAIN_SCRIPT = "/root/examples/train_ddp.py"
+REMOTE_TRAIN_SCRIPT = "/root/examples/train_ddp_resnet50.py"
 #: Default GPU model. The experiment started on "A100-40GB", but the 4-GPU
 #: containers were allocated A100-SXM4-80GB cards regardless of that pin
 #: (recorded in those runs' hardware.txt), so the cells are pinned to the
@@ -484,7 +484,7 @@ def main(
     sweep_variants: str = "baseline,async_h2d",
 ) -> None:
     sys.path.insert(0, str(REPO_ROOT / "examples"))
-    import train_ddp
+    import train_ddp_resnet50 as train_ddp
 
     if variant not in train_ddp.VARIANTS:
         raise SystemExit(f"unknown variant {variant!r}; known: {sorted(train_ddp.VARIANTS)}")

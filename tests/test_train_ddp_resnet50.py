@@ -8,7 +8,7 @@ Nothing here touches a GPU or a process group. A passing suite proves the
 import pytest
 import torch
 
-import train_ddp
+import train_ddp_resnet50 as train_ddp
 
 
 def test_config_round_trips_through_argv_and_dict():

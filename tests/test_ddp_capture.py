@@ -8,7 +8,7 @@ difference between two runs.
 
 import pytest
 
-from shardscope import capture
+from shardscope import ddp_capture as capture
 
 
 def test_schedule_is_the_recorded_one():

@@ -15,7 +15,7 @@ def test_torchrun_argv_launches_one_process_per_gpu_standalone():
     assert "--standalone" in argv
     assert "--nproc-per-node=4" in argv
     assert argv[-2:] == ["--variant", "baseline"]
-    assert any(arg.endswith("train_ddp.py") for arg in argv)
+    assert any(arg.endswith("train_ddp_resnet50.py") for arg in argv)
 
 
 def test_gpu_spec_pins_the_exact_a100_model():

@@ -26,61 +26,36 @@ def test_env_json_output_is_parseable(capsys):
     assert "torch_version" in payload
 
 
-PENDING_NAMES = [command.name for command in PENDING_COMMANDS]
+@pytest.mark.parametrize("command", ["profile", "bench", "compare"])
+def test_execution_commands_require_explicit_arguments(command, tmp_path):
+    with pytest.raises(SystemExit) as caught:
+        main([command])
+    assert caught.value.code == 2
+    assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("command", PENDING_NAMES)
-def test_unimplemented_commands_fail_loudly(command, capsys):
-    # Requirement SS-04 depends on these staying distinct commands; a stub
-    # must exit non-zero rather than silently appear to succeed.
-    assert main([command]) == 2
-    assert "not implemented yet" in capsys.readouterr().err
+@pytest.mark.parametrize(
+    "command,flags",
+    [
+        ("profile", ["--config", "--out"]),
+        ("bench", ["--config", "--out", "--warmup", "--repeat", "--measured-steps"]),
+        ("compare", ["--baseline", "--candidate"]),
+    ],
+)
+def test_execution_interfaces_are_discoverable(command, flags, capsys):
+    with pytest.raises(SystemExit) as caught:
+        main([command, "--help"])
+    assert caught.value.code == 0
+    output = capsys.readouterr().out
+    assert "not implemented" not in output
+    assert all(flag in output for flag in flags)
 
 
-@pytest.mark.parametrize("command", PENDING_NAMES)
-def test_unimplemented_commands_name_the_decision_they_wait_on(command, capsys):
-    # "Unimplemented" and "waiting on a decision the student owns" are
-    # different states; conflating them hides the approval gate.
-    main([command])
-    err = capsys.readouterr().err
-
-    assert "Blocked on:" in err
-    assert "GATE" in err
+def test_no_execution_command_is_pending():
+    assert PENDING_COMMANDS == ()
 
 
-@pytest.mark.parametrize("command", PENDING_COMMANDS, ids=PENDING_NAMES)
-def test_unimplemented_commands_have_no_side_effects(command, tmp_path, capsys):
-    # A refused command must not leave a half-built run directory behind.
-    before = set(tmp_path.iterdir())
-    argv = [command.name]
-    for option in command.options:
-        argv += [option.flag, str(tmp_path / f"{option.flag.lstrip('-')}-target")]
-
-    assert main(argv) == 2
-    assert set(tmp_path.iterdir()) == before
-
-
-def test_the_prd_section_11_interface_target_is_documented(capsys):
-    # PRD v2.0 section 11 names these flags. Declaring them keeps --help
-    # honest about the target shape while the command is still refused.
-    expected = {
-        "profile": ["--config", "--out"],
-        "bench": ["--config", "--out"],
-        "compare": ["--baseline", "--candidate"],
-    }
-    declared = {
-        command.name: [option.flag for option in command.options] for command in PENDING_COMMANDS
-    }
-
-    assert declared == expected
-
-
-def test_report_is_implemented_and_the_rest_still_are_not():
-    assert "report" not in PENDING_NAMES
-    assert PENDING_NAMES == ["profile", "bench", "compare"]
-
-
-def test_report_accepts_the_prd_section_11_flags():
+def test_report_accepts_run_and_output_paths():
     args = build_parser().parse_args(["report", "--run", "runs/x", "--out", "reports/x.html"])
 
     assert str(args.run) == "runs/x"
@@ -88,20 +63,19 @@ def test_report_accepts_the_prd_section_11_flags():
 
 
 def test_memory_lab_commands_are_not_offered():
-    # PRD v2.0 section 10 gates the whole Memory Lab on a Week 7 review that
-    # has not happened; offering the commands would imply otherwise.
-    assert "memory-sweep" not in PENDING_NAMES
-    assert "memory-report" not in PENDING_NAMES
+    # Memory sweeps are outside the supported command interface.
+    for command in ("memory-sweep", "memory-report"):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args([command])
 
 
-def test_help_marks_pending_commands_as_not_implemented(capsys):
+def test_help_lists_implemented_commands(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
-    out = capsys.readouterr().out
-
-    for name in PENDING_NAMES:
-        assert name in out
-    assert "not implemented" in out
+    output = capsys.readouterr().out
+    for name in ("env", "validate", "report", "profile", "bench", "compare"):
+        assert name in output
+    assert "not implemented" not in output
 
 
 class TestReportCommand:
@@ -112,6 +86,13 @@ class TestReportCommand:
 
         assert "baseline" in out.read_text()
         assert str(out) in capsys.readouterr().out
+
+    def test_a_report_of_the_current_directory_names_it(self, make_run, monkeypatch, capsys):
+        monkeypatch.chdir(make_run("baseline"))
+
+        assert main(["report", "--run", ".", "--format", "json"]) == 0
+
+        assert json.loads(capsys.readouterr().out)["run_id"] == "baseline"
 
     def test_the_format_follows_the_output_suffix(self, make_run, tmp_path):
         run_dir = make_run()
@@ -399,3 +380,39 @@ def test_an_unexpected_error_is_not_swallowed(monkeypatch):
 
     with pytest.raises(RuntimeError, match="kaboom"):
         main(["env"])
+
+
+class TestReportDoesNotOverwriteItsInput:
+    @pytest.mark.parametrize("name", ["steps.csv", "environment.json", "summary.json"])
+    def test_an_output_that_is_a_source_artifact_is_refused_with_one_line(
+        self, make_run, name, capsys
+    ):
+        run_dir = make_run()
+        before = (run_dir / name).read_bytes()
+
+        code = main(["report", "--run", str(run_dir), "--out", str(run_dir / name)])
+
+        assert code == 2
+        err = capsys.readouterr().err
+        assert err.startswith("error: ")
+        assert err.count("\n") == 1
+        assert name in err
+        assert (run_dir / name).read_bytes() == before
+
+    def test_an_explicit_format_does_not_bypass_the_check(self, make_run, capsys):
+        run_dir = make_run()
+
+        code = main(
+            [
+                "report",
+                "--run",
+                str(run_dir),
+                "--out",
+                str(run_dir / "steps.csv"),
+                "--format",
+                "csv",
+            ]
+        )
+
+        assert code == 2
+        assert (run_dir / "steps.csv").read_text() == GOOD_STEPS_CSV

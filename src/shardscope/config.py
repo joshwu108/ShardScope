@@ -1,20 +1,10 @@
-"""Run configuration: load and validate the knobs a ShardScope run accepts.
+"""Load and validate single-device training configuration.
 
-PRD v2.0 section 11 specifies ``shardscope profile --config <file>``, so a
-run's knobs must be expressible as a file rather than only as CLI flags --
-otherwise a recorded run cannot be replayed from its own provenance.
+A JSON config records the knobs needed to reproduce a fixture run. Explicit CLI
+flags override file values; omitted flags preserve them. Invalid keys, types,
+and ranges fail before training starts.
 
-Scope boundary, deliberately narrow: the fields below are exactly the knobs
-already implemented and measured in ``examples/train_single.py`` (Week 1,
-requirement SS-01). Profiler knobs -- the ``wait``/``warmup``/``active``/
-``repeat`` schedule, the activity set, and the ``record_function`` marker
-names -- are **not** here, because they are open student decisions (GATE 2.1,
-2.2, 2.3). Adding them before those gates close would mean this module
-choosing a measurement contract on the student's behalf.
-
-Validation is strict on purpose: an unreadable, misspelled or out-of-range
-config must fail before a run starts, not produce a run whose provenance
-disagrees with what actually executed.
+Capture settings require explicit bounded schedules; optional overhead is opt-in.
 """
 
 from __future__ import annotations
@@ -31,20 +21,72 @@ from shardscope.errors import ConfigError
 __all__ = [
     "DATA_RESIDENCY_CHOICES",
     "DEVICE_CHOICES",
+    "SEED_MAX",
+    "SEED_MIN",
+    "CaptureConfig",
     "RunConfig",
     "load_run_config",
 ]
 
-#: Accepted ``device`` values. Mirrors examples/train_single.py; ``auto``
-#: resolves to cuda, then mps, then cpu.
 DEVICE_CHOICES = ("auto", "cpu", "mps", "cuda")
-
-#: Accepted ``data_residency`` values (GATE 1.2 is open; both are supported).
 DATA_RESIDENCY_CHOICES = ("host", "device")
-
-#: Keys beginning with this prefix are ignored, so a config can carry notes.
-#: Same convention as .shardscope-commit-auth.json's ``_comment``.
+SEED_MIN = -(2**63)
+SEED_MAX = 2**64 - 2
 _COMMENT_PREFIX = "_"
+
+
+@dataclass(frozen=True)
+class CaptureConfig:
+    """An explicit finite profiler schedule, with opt-in overhead features."""
+
+    wait: int
+    warmup: int
+    active: int
+    repeat: int
+    activities: tuple[str, ...]
+    record_shapes: bool = False
+    profile_memory: bool = False
+    with_stack: bool = False
+    with_flops: bool = False
+
+    def __post_init__(self):
+        for name in ("wait", "warmup", "active", "repeat"):
+            value = getattr(self, name)
+            minimum = 1 if name in ("active", "repeat") else 0
+            if type(value) is not int or value < minimum:
+                raise ConfigError(f"capture.{name} must be an integer >= {minimum}")
+        if not isinstance(self.activities, (list, tuple)) or not self.activities:
+            raise ConfigError("capture.activities must be a nonempty list of cpu/cuda labels")
+        if any(x not in ("cpu", "cuda") for x in self.activities):
+            raise ConfigError("capture.activities supports only cpu and cuda")
+        if len(set(self.activities)) != len(self.activities):
+            raise ConfigError("capture.activities must not contain duplicates")
+        # Host markers are required for an explicit trace-to-training step map.
+        if "cpu" not in self.activities:
+            raise ConfigError("capture.activities must include cpu for step markers")
+        object.__setattr__(self, "activities", tuple(self.activities))
+        for name in ("record_shapes", "profile_memory", "with_stack", "with_flops"):
+            if type(getattr(self, name)) is not bool:
+                raise ConfigError(f"capture.{name} must be true or false")
+
+    @property
+    def required_steps(self) -> int:
+        return (self.wait + self.warmup + self.active) * self.repeat
+
+    def validate_steps(self, steps: int) -> None:
+        if self.required_steps > steps:
+            raise ConfigError(
+                f"capture schedule requires {self.required_steps} training steps; available {steps}"
+            )
+
+    @classmethod
+    def from_mapping(cls, value):
+        if not isinstance(value, dict):
+            raise ConfigError("capture must be an object")
+        try:
+            return cls(**value)
+        except TypeError as exc:
+            raise ConfigError(f"invalid capture settings: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -55,8 +97,7 @@ class RunConfig:
     described it must not be mutable, or the artifact it is written into
     could disagree with what ran.
 
-    The defaults match ``examples/train_single.py``. They are *defaults*,
-    not settled choices -- GATE 1.1 (model shape and batch size) is open.
+    Defaults match ``examples/train_single.py`` and can be overridden per run.
     """
 
     steps: int = 100
@@ -67,6 +108,7 @@ class RunConfig:
     device: str = "auto"
     data_residency: str = "host"
     synchronize: bool = True
+    capture: CaptureConfig | None = None
 
     def merged(self, **changes: Any) -> RunConfig:
         """Return a new config with the non-``None`` ``changes`` applied.
@@ -125,8 +167,15 @@ def load_run_config(path: str | Path) -> RunConfig:
 
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
+        # JSONDecodeError is one ValueError; an integer literal past
+        # CPython's 4300-digit limit is another, raised with no position.
         raise ConfigError(f"{target} is not valid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise ConfigError(
+            f"{target} is nested too deeply to be read. A config is a flat JSON object "
+            f"with any of: {', '.join(field_names())}."
+        ) from exc
 
     return from_mapping(payload, source=str(target))
 
@@ -167,10 +216,17 @@ def _validate(config: RunConfig, *, source: str) -> RunConfig:
         _require_positive_int(config, name, source)
 
     _require_int(config, "seed", source)
+    _require_seed_in_range(config, source)
     _require_positive_finite_number(config, "learning_rate", source)
     _require_choice(config, "device", DEVICE_CHOICES, source)
     _require_choice(config, "data_residency", DATA_RESIDENCY_CHOICES, source)
     _require_bool(config, "synchronize", source)
+    capture = config.capture
+    if capture is not None:
+        if not isinstance(capture, CaptureConfig):
+            capture = CaptureConfig.from_mapping(capture)
+        capture.validate_steps(config.steps)
+        config = replace(config, capture=capture)
     return config
 
 
@@ -198,6 +254,15 @@ def _require_positive_int(config: RunConfig, name: str, source: str) -> None:
         raise ConfigError(f"{source}: config key {name!r} must be positive, got {value}.")
 
 
+def _require_seed_in_range(config: RunConfig, source: str) -> None:
+    value = _value(config, "seed")
+    if not SEED_MIN <= value <= SEED_MAX:
+        raise ConfigError(
+            f"{source}: config key 'seed' must be between {SEED_MIN} and {SEED_MAX} "
+            f"(a 64-bit generator seed), got {value}."
+        )
+
+
 def _require_positive_finite_number(config: RunConfig, name: str, source: str) -> None:
     value = _value(config, name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -206,9 +271,7 @@ def _require_positive_finite_number(config: RunConfig, name: str, source: str) -
         )
     if not math.isfinite(value):
         raise ConfigError(f"{source}: config key {name!r} must be finite, got {value}.")
-    # A sanity guard, not a tuning decision: a non-positive learning rate
-    # does not describe a training run. Choosing an actual value is the
-    # student's call (GATE 1.1).
+    # Validate the range without choosing a tuning policy.
     if value <= 0:
         raise ConfigError(f"{source}: config key {name!r} must be greater than 0, got {value}.")
 

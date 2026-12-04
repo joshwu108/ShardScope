@@ -1,287 +1,75 @@
-"""Tiny single-device training loop -- the fixture every ShardScope run profiles.
+"""Reproducible single-device training fixture with fixed-seed synthetic input.
 
-Requirement SS-01: a tiny, reproducible PyTorch training example with
-fixed-seed synthetic input.
+Dataset generation uses a dedicated ``torch.Generator`` and model initialization
+uses ``fork_rng`` so neither changes global RNG state. Batches follow the same
+seeded permutation in both data-residency modes.
 
-Authorship: written by the AI agent at the student's request, under the
-"Project plumbing" row of PRD v2.0 section 13 ("Project scaffold, examples,
-CLI, parsers, reports, fixtures"). It contains no custom kernels and no
-device hot-path optimization; those remain student-owned. Nothing here may be
-presented as the student's own GPU work.
+Host residency copies each batch to the device during the step. Device residency
+places the dataset on the device before training, so no per-step host-to-device
+copy exists. The small model and default batch size keep fixture runs bounded.
 
-Design notes that later weeks depend on:
-
-* ``make_synthetic_dataset`` draws from its own ``torch.Generator`` and
-  ``build_model`` initializes inside ``fork_rng``, so neither disturbs the
-  global RNG. A fixture that silently reseeds would make every later
-  before/after comparison suspect.
-* Batches come from one seeded permutation with wrap-around, so the *same*
-  examples are seen in the same order regardless of where the data lives.
-  That is what makes the two ``--data-residency`` modes comparable.
-* ``.item()`` on the loss forces a device synchronize, so it is called only
-  after the step timer stops. Otherwise ``--no-sync`` would secretly
-  synchronize and measure the same thing as ``--sync``.
-
-Open approval gates (PRD v2.0 section 13 approval gate) -- current values are
-defaults, not decisions:
-
-* GATE 1.1 model shape and batch size: the defaults below (a 9,098-parameter
-  CNN, batch 64) are chosen to keep steps and traces small. Replace them if
-  the student wants a different operating point.
-* GATE 1.2 data residency: deliberately unresolved. ``host`` copies each
-  batch to the device per step, so a host-to-device transfer exists and can
-  be measured; ``device`` pre-places the whole dataset, so no such transfer
-  exists and ``h2d_copy_ms`` is structurally absent. Both run; the student
-  picks after measuring.
+Loss extraction happens after the timer stops because ``.item()`` synchronizes
+the device. Moving it into the timed region would change ``--no-sync`` semantics.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-import math
 import os
 import sys
-import time
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
-from torch import nn
 
-NUM_CLASSES = 10
-IMAGE_SIZE = 28
-DEFAULT_SAMPLES = 2048
-DEFAULT_BATCH_SIZE = 64
-DEFAULT_STEPS = 100
-DEFAULT_LEARNING_RATE = 0.01
-
-DATA_RESIDENCY_CHOICES = ("host", "device")
-DEVICE_CHOICES = ("auto", "cpu", "mps", "cuda")
-
-STEP_CSV_COLUMNS = (
-    "step",
-    "loss",
-    "step_time_ms",
-    "data_residency",
-    "synchronized",
+from shardscope import execution
+from shardscope.execution import (
+    DATA_RESIDENCY_CHOICES,
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_LEARNING_RATE,
+    DEFAULT_SAMPLES,
+    DEFAULT_STEPS,
+    DEVICE_CHOICES,
+    _mps_is_usable,
+    step_csv_text,
+    summarize,
+)
+from shardscope.execution import (
+    IMAGE_SIZE as IMAGE_SIZE,
+)
+from shardscope.execution import (
+    NUM_CLASSES as NUM_CLASSES,
+)
+from shardscope.execution import (
+    STEP_CSV_COLUMNS as STEP_CSV_COLUMNS,
+)
+from shardscope.execution import (
+    StepRecord as StepRecord,
+)
+from shardscope.execution import (
+    _batch_index_schedule as _batch_index_schedule,
+)
+from shardscope.execution import (
+    build_model as build_model,
+)
+from shardscope.execution import (
+    make_synthetic_dataset as make_synthetic_dataset,
+)
+from shardscope.execution import (
+    write_step_csv as write_step_csv,
 )
 
 
-@dataclass(frozen=True)
-class StepRecord:
-    """One training iteration's measurement.
-
-    ``data_residency`` and ``synchronized`` travel with the number because a
-    step time is only comparable against another step time measured the same
-    way.
-    """
-
-    step: int
-    loss: float
-    step_time_ms: float
-    data_residency: str
-    synchronized: bool
-
-
-def make_synthetic_dataset(
-    n_samples: int,
-    seed: int,
-    *,
-    image_size: int = IMAGE_SIZE,
-    num_classes: int = NUM_CLASSES,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(images, labels)`` drawn from a seed-local generator.
-
-    The data is meaningless by design (PRD v2.0 section 5, SS-01 asks for
-    seeded synthetic input and no accuracy score); only its shape, dtype and
-    reproducibility matter.
-    """
-    if n_samples <= 0:
-        raise ValueError(f"n_samples must be positive, got {n_samples}")
-
-    generator = torch.Generator().manual_seed(seed)
-    images = torch.randn(
-        n_samples, 1, image_size, image_size, generator=generator, dtype=torch.float32
-    )
-    labels = torch.randint(0, num_classes, (n_samples,), generator=generator, dtype=torch.int64)
-    return images, labels
-
-
-def build_model(*, seed: int, num_classes: int = NUM_CLASSES) -> nn.Module:
-    """Build the small CNN, initialized deterministically for ``seed``.
-
-    ``fork_rng`` keeps the initialization from consuming global randomness.
-    """
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        return nn.Sequential(
-            nn.Conv2d(1, 8, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(8, 16, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Flatten(),
-            nn.Linear(16 * 7 * 7, num_classes),
-        )
-
-
-def _mps_is_usable() -> bool:
-    backend = getattr(torch.backends, "mps", None)
-    if backend is None:
-        return False
-    try:
-        return bool(backend.is_available())
-    except Exception:  # pragma: no cover - platform-specific
-        return False
-
-
-def resolve_device(request: str) -> torch.device:
-    """Turn a device request into a concrete device, falling back honestly."""
-    if request not in DEVICE_CHOICES:
-        raise ValueError(f"unknown device {request!r}; choose from {DEVICE_CHOICES}")
+def resolve_device(request):
     if request == "auto":
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if _mps_is_usable():
-            return torch.device("mps")
-        return torch.device("cpu")
-    return torch.device(request)
+        request = "cuda" if torch.cuda.is_available() else "mps" if _mps_is_usable() else "cpu"
+    return execution.resolve_device(request)
 
 
-def _synchronize(device: torch.device) -> None:
-    """Drain the device queue so a wall-clock reading means what it says."""
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    elif device.type == "mps":
-        torch.mps.synchronize()
-
-
-def _batch_index_schedule(n_samples: int, batch_size: int, steps: int, seed: int) -> torch.Tensor:
-    """Indices for every step, as one ``(steps, batch_size)`` tensor.
-
-    One seeded permutation, wrapped around as needed. Computing it up front
-    keeps batch selection identical across residency modes and devices.
-    """
-    generator = torch.Generator().manual_seed(seed + 1)
-    order = torch.randperm(n_samples, generator=generator)
-    needed = steps * batch_size
-    repeats = -(-needed // n_samples)  # ceiling division
-    flat = order.repeat(repeats)[:needed]
-    return flat.view(steps, batch_size)
-
-
-def run_training(
-    *,
-    steps: int,
-    batch_size: int,
-    device: str = "auto",
-    seed: int = 0,
-    data_residency: str = "host",
-    synchronize: bool = True,
-    n_samples: int = DEFAULT_SAMPLES,
-    learning_rate: float = DEFAULT_LEARNING_RATE,
-) -> tuple[StepRecord, ...]:
-    """Train for ``steps`` iterations and return one record per step."""
-    if steps <= 0:
-        raise ValueError(f"steps must be positive, got {steps}")
-    if batch_size <= 0:
-        raise ValueError(f"batch_size must be positive, got {batch_size}")
-    if data_residency not in DATA_RESIDENCY_CHOICES:
-        raise ValueError(
-            f"data_residency must be one of {DATA_RESIDENCY_CHOICES}, got {data_residency!r}"
-        )
-
-    target = resolve_device(device)
-    images, labels = make_synthetic_dataset(n_samples=n_samples, seed=seed)
-    if data_residency == "device":
-        images = images.to(target)
-        labels = labels.to(target)
-
-    model = build_model(seed=seed).to(target)
-    optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate)
-    loss_fn = nn.CrossEntropyLoss()
-    schedule = _batch_index_schedule(n_samples, batch_size, steps, seed)
-
-    records: list[StepRecord] = []
-    for step in range(steps):
-        indices = schedule[step]
-        if synchronize:
-            _synchronize(target)
-        started = time.perf_counter()
-
-        batch_images = images[indices]
-        batch_labels = labels[indices]
-        if data_residency == "host":
-            batch_images = batch_images.to(target)
-            batch_labels = batch_labels.to(target)
-
-        optimizer.zero_grad(set_to_none=True)
-        logits = model(batch_images)
-        loss = loss_fn(logits, batch_labels)
-        loss.backward()
-        optimizer.step()
-
-        if synchronize:
-            _synchronize(target)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-
-        # Read the loss only after the timer stops: .item() blocks on the
-        # device, which would make --no-sync silently synchronize.
-        records.append(
-            StepRecord(
-                step=step,
-                loss=float(loss.detach().item()),
-                step_time_ms=elapsed_ms,
-                data_residency=data_residency,
-                synchronized=synchronize,
-            )
-        )
-
-    return tuple(records)
-
-
-def write_step_csv(path: str | Path, records: Sequence[StepRecord]) -> None:
-    """Write per-step records to ``path`` (requirement SS-03, CSV half)."""
-    if not records:
-        raise ValueError("refusing to write a step CSV with no records")
-
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(STEP_CSV_COLUMNS))
-        writer.writeheader()
-        for record in records:
-            writer.writerow(asdict(record))
-
-
-def summarize(records: Sequence[StepRecord]) -> dict[str, float]:
-    """Plain descriptive statistics over a run's step times.
-
-    Nearest-rank percentile, so every reported figure is an actual observed
-    step time rather than an interpolation between two of them.
-
-    These come from a *timed* run, not from the warm unprofiled benchmark
-    Week 3 adds, and must not be quoted as throughput results.
-    """
-    if not records:
-        raise ValueError("refusing to summarize an empty record set")
-
-    times = sorted(record.step_time_ms for record in records)
-    count = len(times)
-    midpoint = count // 2
-    median = times[midpoint] if count % 2 else (times[midpoint - 1] + times[midpoint]) / 2
-    p95_index = min(count - 1, math.ceil(0.95 * count) - 1)
-    return {
-        "steps": float(count),
-        "median_step_ms": median,
-        "p95_step_ms": times[p95_index],
-        "min_step_ms": times[0],
-        "max_step_ms": times[-1],
-    }
+def run_training(*, device="auto", **kwargs):
+    """Run the shared training loop using the fixture's resolved device."""
+    return execution.run_training(device=str(resolve_device(device)), **kwargs)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -297,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help="JSON run config (PRD v2.0 section 11); explicit flags below override it",
+        help="JSON run config; explicit flags below override it",
     )
     parser.add_argument("--steps", type=int, default=None, help=f"default {DEFAULT_STEPS}")
     parser.add_argument(
@@ -356,22 +144,7 @@ def _resolve_config(args):
 
 
 def out_dir_problem(out_dir: Path) -> str | None:
-    """Say why ``out_dir`` cannot receive a run's artifacts, or return ``None``.
-
-    Called before the first step. The artifacts are written after the last
-    one, so without this check a mistyped path throws away every measured
-    step and reports it as a traceback out of ``mkdir``.
-
-    Nothing is created here. A directory made up front would be left behind
-    empty if the run then failed, and an empty run directory reads as a run
-    that measured nothing.
-
-    The writability probe is a convenience, not a guarantee: ``os.access``
-    is bypassed for root and does not reflect NTFS ACLs on Windows, and a
-    permission can change between this check and the write. The real write
-    in :func:`main` still handles ``OSError``, so this only moves the common
-    failure earlier -- it does not replace that handler.
-    """
+    """Say why ``out_dir`` cannot receive a run's artifacts, or return ``None``.r."""
     if out_dir.exists() and not out_dir.is_dir():
         return (
             f"--out-dir {out_dir} exists and is not a directory. Point it at a new "
@@ -389,9 +162,10 @@ def out_dir_problem(out_dir: Path) -> str | None:
 
 
 def _write_run_artifacts(out_dir: Path, args, config, records, stats, device) -> None:
+    """Write the artifact triple, each file landing whole or not at all."""
+    from shardscope.artifacts import replace_file_contents
     from shardscope.env import capture_environment
 
-    write_step_csv(out_dir / "steps.csv", records)
     environment = capture_environment().with_extra(
         steps=config.steps,
         batch_size=config.batch_size,
@@ -406,15 +180,20 @@ def _write_run_artifacts(out_dir: Path, args, config, records, stats, device) ->
         profiled=False,
         source="examples/train_single.py",
     )
-    (out_dir / "environment.json").write_text(environment.to_json() + "\n", encoding="utf-8")
-    (out_dir / "summary.json").write_text(
-        json.dumps(stats, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    documents = (
+        ("steps.csv", step_csv_text(records)),
+        ("environment.json", environment.to_json() + "\n"),
+        ("summary.json", json.dumps(stats, indent=2, sort_keys=True) + "\n"),
     )
+    for name, text in documents:
+        replace_file_contents(out_dir / name, text)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # build the arguments and flags to be used by the CLI
     args = build_parser().parse_args(argv)
 
+    # fetch the config
     config, error = _resolve_config(args)
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
@@ -426,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {problem}", file=sys.stderr)
             return 2
 
+    # training pipeline
     records = run_training(
         steps=config.steps,
         batch_size=config.batch_size,
@@ -459,18 +239,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             _write_run_artifacts(args.out_dir, args, config, records, stats, device)
         except OSError as exc:
-            # The run itself succeeded; say plainly that its artifacts did
-            # not survive, so the numbers above are not mistaken for a
-            # recorded run.
-            # "may be incomplete", not "were not saved": the three files
-            # are written in sequence, so a failure partway through leaves
-            # some of them. Claiming nothing survived would be as wrong as
-            # claiming the run was recorded.
             print(
                 f"error: the run finished but its artifacts could not be written to "
-                f"{args.out_dir}: {exc.strerror or exc}. This run is not recorded and "
-                "the directory may hold an incomplete artifact set; 'shardscope "
-                "report' will refuse it. Repeat the run.",
+                f"{args.out_dir}: {exc.strerror or exc}. This run is not recorded. The "
+                "directory may hold an incomplete artifact set, or a mix of this run's "
+                "files and an earlier recording's; do not report from it. Repeat the run.",
                 file=sys.stderr,
             )
             return 2
