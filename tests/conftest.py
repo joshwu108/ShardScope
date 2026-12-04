@@ -20,9 +20,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples"
+BENCHMARKS = REPO_ROOT / "benchmarks"
 
-if str(EXAMPLES) not in sys.path:
-    sys.path.insert(0, str(EXAMPLES))
+for _scripts_dir in (EXAMPLES, BENCHMARKS):
+    if str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
 
 
 #: Header + three rows in exactly the shape examples/train_single.py writes.

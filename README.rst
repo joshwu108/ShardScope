@@ -253,27 +253,151 @@ What this version cannot do, and why. None of these are oversights: each one
 waits on a measurement decision that has to be made deliberately, and
 guessing would produce a number nobody could defend.
 
-* **No profiler capture.** ``shardscope profile`` is declared but refuses to
-  run. The capture schedule, the activity set, and the ``record_function``
-  marker names every later rule keys off are unsettled, and they determine
-  what a trace *means*.
+* **No ``shardscope profile`` command.** It is declared but refuses to run.
+  A capture contract now exists in ``shardscope.capture`` (schedule, activity
+  set, marker names) and is used by the Modal DDP experiment below; wiring it
+  into the CLI, and the single-device fixture, has not been done.
 * **No profiled per-step fields.** ``data_wait_ms``, ``h2d_copy_ms`` and the
   rest have no reader and no renderer. A per-step CSV that carries them is
   refused, not partially loaded.
 * **No bottleneck diagnosis, thresholds or confidence labels.** A report
   states that a diagnosis is absent and names the decision it waits on.
-* **No throughput benchmark or before/after comparison.** ``bench`` and
-  ``compare`` refuse to run: without an agreed warmup count, repeat count
-  and variance test, a percentage change would be undefendable.
+* **No ``bench`` or ``compare`` CLI command.** Both refuse to run. The
+  Modal DDP experiment below has its own benchmark harness and analysis
+  script with a stated methodology; the general-purpose CLI commands still
+  wait on a methodology decision that covers the single-device fixture too.
 * **No statistics computed by the report.** It prints what ``summary.json``
   recorded and derives nothing, not even a mean.
-* **Single-device only.** ``examples/train_ddp.py`` is a skeleton. Nothing
-  here has produced a multi-GPU or NCCL measurement, and ``shardscope env``
-  reports whether the host could.
+* **Multi-GPU results come only from the Modal experiment.**
+  ``examples/train_ddp.py`` runs under torchrun on CUDA hosts; it refuses
+  anywhere else, and ``shardscope env`` reports whether a host could run
+  it. No DDP number in this repository was produced on a laptop.
 * **No multi-run or sweep reporting.** ``report`` takes one run directory.
 * **Reports are local artifacts.** ``runs/`` and ``reports/`` are
   git-ignored: both embed the producing machine's paths, device names and
   library versions.
+
+Modal DDP experiment
+====================
+
+One multi-GPU experiment has been run, on rented hardware, with the
+methodology fixed before the first measured step. Everything below is
+reproducible from this checkout plus a Modal account; the raw artifacts live
+in the Modal Volume ``shardscope-ddp-runs`` and, once fetched, under
+``runs/modal/`` (git-ignored).
+
+**Workload.** torchvision ResNet-50, random initialization, 1000 classes,
+3x224x224 inputs, bf16 autocast, SGD (lr 0.01, momentum 0.9), per-GPU batch
+64. Inputs are *synthetic*: a seeded in-memory pool of 2048 uint8 images,
+converted to float and normalized per sample by 4 ``DataLoader`` workers per
+rank, sharded with ``DistributedSampler``. The pipeline is realistic (loader
+-> pinned host memory -> device copy -> forward/backward -> NCCL allreduce
+-> optimizer); the data is not, and no statement about model quality
+follows from it. ResNet-50 was chosen because it is an established
+reference workload with a ~100 MB fp32 gradient allreduce per step: enough
+communication to observe, not enough to dominate.
+
+**Hardware.** One Modal container per run, requesting exactly
+``A100-40GB``, ``A100-40GB:2`` or ``A100-40GB:4``. The allocated devices are
+recorded per run (``hardware.txt``, ``rank*.json``): NVIDIA A100-SXM4-40GB,
+NVLink present, torch 2.14.1+cu130, NCCL 2.30.7, cuDNN 9.24.
+
+**Scaling methodology: weak scaling.** Per-GPU batch is fixed at 64, so the
+global batch is 64, 128 and 256. Speedup(N) is the median examples/s at N
+GPUs divided by the median at 1 GPU; efficiency is speedup divided by N.
+Strong scaling was not measured and no figure mixes the two.
+
+**Timing.** 20 warmup steps, then 3 windows of 100 measured steps per
+launch. Every rank brackets each window with ``torch.cuda.synchronize()``
+and ``dist.barrier()``; the window's wall time is the longest per-rank
+interval; throughput is ``100 * 64 * N / wall``. Each configuration was
+launched twice (separate containers), giving 6 windows per cell. Profiled
+runs are a separate mode with their own run IDs and never contribute a
+throughput number.
+
+**Commands.**
+
+.. code-block:: console
+
+   $ uv pip install -e ".[dev,modal]"
+   $ modal run benchmarks/modal_app.py --gpus 2 --mode smoke --warmup-steps 3 --measured-steps 5 --windows 1
+   $ modal run benchmarks/modal_app.py --gpus 4 --mode bench --variant baseline --launches 2
+   $ modal run benchmarks/modal_app.py --gpus 4 --mode profile --variant baseline
+   $ modal volume get shardscope-ddp-runs /runs runs/modal/ --force
+   $ python benchmarks/analyze_ddp.py --runs-root runs/modal/runs --out-dir runs/modal/analysis
+
+``--variant`` selects one of the pre-registered single-switch candidates in
+``examples/train_ddp.py`` (``async_h2d``, ``workers8``, ``comm_buckets``,
+``channels_last``). Every launch appends to ``runs/modal/ledger.csv`` with
+its container time and an estimated cost; that ledger is a local estimate,
+not a provider-enforced spending cap.
+
+**Trace analysis.** ``shardscope.parse`` reads one rank's Chrome trace and
+breaks each ``ss.step`` into device busy time (the *union* of kernel, copy
+and NCCL intervals), exposed NCCL time (NCCL kernel time minus its
+*intersection* with compute kernels) and host-side phase waits. Overlapping
+durations are never summed into a share of step time.
+
+**Results (2026-12-03).** The defensible cells are the two *same-container
+sweeps*: every GPU count and both variants ran back to back inside one
+``A100-80GB:4`` container (CUDA_VISIBLE_DEVICES subsets), because a Modal
+request string does not pin one SKU -- separate allocations returned
+A100-SXM4-40GB, A100-SXM4-80GB and A100 80GB PCIe cards, and two containers
+of the same SKU differed by 9% on the same baseline. Three windows of 100
+steps per cell; median examples/s, with min-max in
+``runs/modal/analysis/summary.md``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Container
+     - Variant
+     - 1 GPU
+     - 2 GPUs (speedup, eff.)
+     - 4 GPUs (speedup, eff.)
+   * - sweep 126052
+     - baseline
+     - 1131.9
+     - 2118.8 (1.87x, 0.94)
+     - 4051.9 (3.58x, 0.90)
+   * - sweep 126052
+     - async_h2d
+     - 1168.1 (+3.2%)
+     - 2201.5 (+3.9%)
+     - 4213.3 (+4.0%)
+   * - sweep 4a4bdd
+     - baseline
+     - 1090.9
+     - 1980.0 (1.82x, 0.91)
+     - 3716.0 (3.41x, 0.85)
+   * - sweep 4a4bdd
+     - async_h2d
+     - 1148.7 (+5.3%)
+     - 2071.8 (+4.6%)
+     - 3960.8 (+6.6%)
+
+``async_h2d`` changes one thing: ``.to(device, non_blocking=True)`` on the
+pinned batch. It was selected by the pre-registered rule after the baseline
+traces showed the host blocked 6.7-13.1 ms per step inside the synchronous
+copy (a stream-ordered copy waits for the previous step's GPU work, then the
+GPU starves while the CPU launches the next forward). With the change the
+host wait is 0.2-0.4 ms. The paired gain is 3-7% at every GPU count; it is
+a CPU/GPU overlap effect, not a communication optimization.
+
+What the traces and the unprofiled per-step timings also show: a 65-131 ms
+loader stall once per *per-rank epoch*, at step 32, 16 and 8 for 1, 2 and 4
+GPUs respectively (the 2048-sample pool is sharded, so shards shrink under
+weak scaling and the ``DataLoader`` iterator restarts more often). In the
+unprofiled runs these spikes cost 0.4-1.8% of window time at 1 GPU,
+6.0-8.4% at 2 and 10.0-13.6% at 4, and account for most of the scaling loss.
+Exposed NCCL time at 4 GPUs is a median 1-12 ms per step depending on rank
+and overlaps compute for the most part. No candidate for the loader restart
+was pre-registered, so it is reported, not optimized.
+
+Earlier single-container cells (``runs/modal/analysis/summary.md``, grouped
+by allocated device name) are kept as evidence but not compared across SKUs.
+Seven launches that failed on a launcher bug before torchrun started are
+preserved as run directories without ``result.json``.
 
 Troubleshooting
 ===============
@@ -395,9 +519,13 @@ Repository layout
 .. code-block:: text
 
    src/shardscope/     cli, env, config, errors, artifacts, availability,
-                       report/html_report; capture/parse/rules skeletons
-   examples/           train_single.py, train_ddp.py
-   benchmarks/         unprofiled throughput harness and comparisons
+                       report/html_report; capture (profiler contract),
+                       parse (Chrome-trace reader), ddp_metrics (throughput,
+                       speedup, efficiency); rules skeleton
+   examples/           train_single.py, train_ddp.py (torchrun/DDP workload)
+   benchmarks/         modal_app.py (Modal launcher), analyze_ddp.py
+                       (analysis over raw run directories); run_baseline.py
+                       and compare.py remain stubs for the CLI commands
    tests/              unit and integration tests
    tools/              dev.py (all checks), bootstrap and safe-commit helpers
 
